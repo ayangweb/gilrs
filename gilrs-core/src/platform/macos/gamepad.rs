@@ -16,7 +16,8 @@ use objc2_core_foundation::{kCFRunLoopDefaultMode, CFRetained, CFRunLoop, Type};
 use objc2_io_kit::{
     kHIDPage_GenericDesktop, kHIDPage_VendorDefinedStart, kHIDUsage_GD_GamePad,
     kHIDUsage_GD_Joystick, kHIDUsage_GD_MultiAxisController, kIOHIDOptionsTypeNone,
-    kIOReturnSuccess, IOHIDDevice, IOHIDElement, IOHIDManager, IOHIDValue, IOReturn,
+    kIOReturnSuccess, IOHIDDevice, IOHIDElement, IOHIDElementType, IOHIDManager, IOHIDValue,
+    IOReturn,
 };
 use uuid::Uuid;
 use vec_map::VecMap;
@@ -836,8 +837,9 @@ fn snapshot_devices(
             id
         };
 
+        let mut cookies = Vec::new();
         let mut elements = Vec::new();
-        collect_snapshot_elements(device_elements(device), &mut elements);
+        collect_snapshot_elements(device_elements(device), &mut cookies, &mut elements);
         for element in elements {
             if let Some(value) = device_value(device, &element) {
                 emit_value_event(id, &value, tx, epoch);
@@ -878,14 +880,39 @@ fn send_context_event(
     }
 }
 
+fn should_collect_snapshot_element(
+    type_: IOHIDElementType,
+    page: u32,
+    usage: u32,
+    cookie: u32,
+    cookies: &mut Vec<u32>,
+) -> bool {
+    let supported_input = element_is_axis(type_, page, usage)
+        || element_is_button(type_, page, usage)
+        || element_is_hat(type_, page, usage);
+    if !supported_input || cookies.contains(&cookie) {
+        return false;
+    }
+    cookies.push(cookie);
+    true
+}
+
 fn collect_snapshot_elements(
     elements: Vec<CFRetained<IOHIDElement>>,
+    cookies: &mut Vec<u32>,
     output: &mut Vec<CFRetained<IOHIDElement>>,
 ) {
     for element in elements {
-        if element_is_collection(element.r#type()) {
-            collect_snapshot_elements(element_children(&element), output);
-        } else {
+        let type_ = element.r#type();
+        if element_is_collection(type_) {
+            collect_snapshot_elements(element_children(&element), cookies, output);
+        } else if should_collect_snapshot_element(
+            type_,
+            element.usage_page(),
+            element.usage(),
+            element.cookie(),
+            cookies,
+        ) {
             output.push(element);
         }
     }
@@ -1165,7 +1192,76 @@ unsafe extern "C-unwind" fn input_value_cb(
 mod tests {
     use super::*;
     use objc2_core_foundation::CFRunLoopRunResult;
+    use objc2_io_kit::{kHIDPage_Button, kHIDUsage_Button_1, kHIDUsage_GD_X};
     use std::time::Instant;
+
+    #[test]
+    fn snapshot_filter_rejects_non_input_and_unsupported_elements() {
+        let mut cookies = Vec::new();
+        assert!(!should_collect_snapshot_element(
+            IOHIDElementType::Feature,
+            kHIDPage_GenericDesktop,
+            kHIDUsage_GD_X,
+            1,
+            &mut cookies,
+        ));
+        assert!(!should_collect_snapshot_element(
+            IOHIDElementType::Output,
+            kHIDPage_Button,
+            kHIDUsage_Button_1,
+            2,
+            &mut cookies,
+        ));
+        assert!(!should_collect_snapshot_element(
+            IOHIDElementType::Collection,
+            kHIDPage_GenericDesktop,
+            kHIDUsage_GD_X,
+            3,
+            &mut cookies,
+        ));
+        assert!(!should_collect_snapshot_element(
+            IOHIDElementType::Input_Misc,
+            kHIDPage_VendorDefinedStart,
+            1,
+            4,
+            &mut cookies,
+        ));
+        assert!(cookies.is_empty());
+    }
+
+    #[test]
+    fn snapshot_filter_accepts_supported_inputs_and_deduplicates_cookies() {
+        let mut cookies = Vec::new();
+        assert!(should_collect_snapshot_element(
+            IOHIDElementType::Input_Axis,
+            kHIDPage_GenericDesktop,
+            kHIDUsage_GD_X,
+            10,
+            &mut cookies,
+        ));
+        assert!(!should_collect_snapshot_element(
+            IOHIDElementType::Input_Axis,
+            kHIDPage_GenericDesktop,
+            kHIDUsage_GD_X,
+            10,
+            &mut cookies,
+        ));
+        assert!(should_collect_snapshot_element(
+            IOHIDElementType::Input_Button,
+            kHIDPage_Button,
+            kHIDUsage_Button_1,
+            11,
+            &mut cookies,
+        ));
+        assert!(should_collect_snapshot_element(
+            IOHIDElementType::Input_Misc,
+            kHIDPage_GenericDesktop,
+            USAGE_AXIS_DPADX,
+            12,
+            &mut cookies,
+        ));
+        assert_eq!(cookies, vec![10, 11, 12]);
+    }
 
     /// Process CPU time consumed so far, in seconds.
     fn process_cpu_seconds() -> f64 {

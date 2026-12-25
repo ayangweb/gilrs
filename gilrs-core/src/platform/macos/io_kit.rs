@@ -108,9 +108,7 @@ pub fn device_value(
     // treats the pointee as an out-parameter (never reading the initial null as
     // non-null), and on `kIOReturnSuccess` writes a borrowed `IOHIDValueRef`
     // following the CoreFoundation Get Rule.
-    unsafe {
-        device_value_with(|p_value| device.value(element, NonNull::from(p_value).cast()))
-    }
+    unsafe { device_value_with(|p_value| device.value(element, NonNull::from(p_value).cast())) }
 }
 
 /// # Safety
