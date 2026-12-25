@@ -22,11 +22,11 @@ use objc2_io_kit::{
     kIOHIDOptionsTypeNone, kIOHIDPrimaryUsageKey, kIOHIDPrimaryUsagePageKey, kIOHIDProductIDKey,
     kIOHIDProductKey, kIOHIDVendorIDKey, kIOHIDVersionNumberKey, kIOReturnSuccess, IOHIDDevice,
     IOHIDElement, IOHIDElementType, IOHIDManager, IOHIDValue, IOObjectRelease, IOObjectRetain,
-    IORegistryEntryGetRegistryEntryID, IO_OBJECT_NULL,
+    IORegistryEntryGetRegistryEntryID, IOReturn, IO_OBJECT_NULL,
 };
 
 use std::ffi::CStr;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
 pub fn new_manager() -> Option<CFRetained<IOHIDManager>> {
     let manager = IOHIDManager::new(None, kIOHIDOptionsTypeNone);
@@ -102,18 +102,33 @@ pub fn device_value(
     device: &IOHIDDevice,
     element: &IOHIDElement,
 ) -> Option<CFRetained<IOHIDValue>> {
-    extern "C" {
-        fn IOHIDDeviceGetValue(
-            device: &IOHIDDevice,
-            element: &IOHIDElement,
-        ) -> Option<NonNull<IOHIDValue>>;
+    // SAFETY: `p_value` points to a valid, aligned, writable `*mut IOHIDValue`
+    // slot initialized to null. `NonNull<*mut IOHIDValue>` and
+    // `NonNull<NonNull<IOHIDValue>>` share the same layout, `IOHIDDeviceGetValue`
+    // treats the pointee as an out-parameter (never reading the initial null as
+    // non-null), and on `kIOReturnSuccess` writes a borrowed `IOHIDValueRef`
+    // following the CoreFoundation Get Rule.
+    unsafe {
+        device_value_with(|p_value| device.value(element, NonNull::from(p_value).cast()))
     }
+}
 
-    // SAFETY: IOHIDDeviceGetValue accepts the retained device and element
-    // references supplied by the caller and returns a retained IOHIDValueRef.
-    let value = unsafe { IOHIDDeviceGetValue(device, element) }?;
-    // SAFETY: The returned pointer follows the CF retain contract above.
-    Some(unsafe { CFRetained::from_raw(value) })
+/// # Safety
+///
+/// If `fetch` returns `kIOReturnSuccess` and writes a non-null pointer into the
+/// out-parameter slot, that pointer must be a valid borrowed `IOHIDValueRef`
+/// following the CoreFoundation Get Rule.
+unsafe fn device_value_with(
+    fetch: impl FnOnce(&mut *mut IOHIDValue) -> IOReturn,
+) -> Option<CFRetained<IOHIDValue>> {
+    let mut raw_value: *mut IOHIDValue = ptr::null_mut();
+    if fetch(&mut raw_value) != kIOReturnSuccess {
+        return None;
+    }
+    let value = NonNull::new(raw_value)?;
+    // SAFETY: Upheld by the caller contract above; `CFRetained::retain`
+    // balances ownership for a borrowed CF object (Get Rule).
+    Some(unsafe { CFRetained::retain(value) })
 }
 
 pub fn device_elements(device: &IOHIDDevice) -> Vec<CFRetained<IOHIDElement>> {
@@ -362,3 +377,34 @@ pub const USAGE_BTN_DPAD_LEFT: u32 = kHIDUsage_Button_1 + 17; // unconfirmed
 pub const USAGE_BTN_DPAD_RIGHT: u32 = kHIDUsage_Button_1 + 18; // unconfirmed
 pub const USAGE_BTN_C: u32 = kHIDUsage_Button_1 + 19; // unconfirmed
 pub const USAGE_BTN_Z: u32 = kHIDUsage_Button_1 + 20; // unconfirmed
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_io_kit::kIOReturnBadArgument;
+
+    #[test]
+    fn device_value_ignores_error_return_code() {
+        // SAFETY: Closure returns an error code, so `raw_value` is never dereferenced.
+        let result = unsafe {
+            device_value_with(|p_value| {
+                // Simulate a bogus non-null write alongside an error return code.
+                *p_value = kIOReturnBadArgument as usize as *mut IOHIDValue;
+                kIOReturnBadArgument as IOReturn
+            })
+        };
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn device_value_ignores_null_output_on_success() {
+        // SAFETY: Closure writes null, so nothing is dereferenced or retained.
+        let result = unsafe {
+            device_value_with(|p_value| {
+                *p_value = ptr::null_mut();
+                kIOReturnSuccess
+            })
+        };
+        assert!(result.is_none());
+    }
+}
